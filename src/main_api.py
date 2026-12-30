@@ -12,6 +12,7 @@ from fastapi import FastAPI, HTTPException, Query
 from pydantic import BaseModel, Field
 
 from src import database
+from src.webhooks import router as accounts_router
 
 
 class AuditLogCreate(BaseModel):
@@ -28,8 +29,11 @@ app = FastAPI(
         "Controlled API endpoints for reading synthetic CRM data "
         "and recording agent audit activity."
     ),
-    version="1.1.0",
+    version="1.2.0",
 )
+
+
+app.include_router(accounts_router)
 
 
 @app.get("/health")

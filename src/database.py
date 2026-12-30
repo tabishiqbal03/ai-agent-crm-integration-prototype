@@ -5,8 +5,10 @@ FastAPI endpoints use this module for all direct database access.
 The agent communicates with the database only through the API.
 """
 
+import json
 import sqlite3
-from datetime import datetime
+from contextlib import closing
+from datetime import datetime, timezone
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -155,4 +157,87 @@ def get_audit_logs(limit: int = 50) -> list[dict]:
             (limit,),
         ).fetchall()
 
+    return [dict(row) for row in rows]
+
+
+def _ensure_accounts_events_table(connection: sqlite3.Connection) -> None:
+    # Existing demo databases can use the webhook without regeneration.
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS accounts_events (
+            event_id TEXT PRIMARY KEY,
+            event_type TEXT NOT NULL,
+            customer_id TEXT NOT NULL,
+            invoice_id TEXT NOT NULL,
+            amount_minor INTEGER NOT NULL,
+            currency TEXT NOT NULL,
+            received_at TEXT NOT NULL,
+            review_status TEXT NOT NULL DEFAULT 'pending_review'
+        )
+        """
+    )
+
+
+def record_accounts_event(event: dict) -> str:
+    """Save an event and its audit entry together, without modifying the customer."""
+    with closing(get_connection()) as connection, connection:
+        # Serialize the duplicate check and insert, including concurrent retries.
+        connection.execute("BEGIN IMMEDIATE")
+        _ensure_accounts_events_table(connection)
+        existing = connection.execute(
+            "SELECT * FROM accounts_events WHERE event_id = ?",
+            (event["event_id"],),
+        ).fetchone()
+
+        if existing is not None:
+            matches = all(existing[key] == value for key, value in event.items())
+            return "duplicate" if matches else "conflict"
+
+        customer = connection.execute(
+            "SELECT 1 FROM customers WHERE customer_id = ?",
+            (event["customer_id"],),
+        ).fetchone()
+        if customer is None:
+            return "unknown_customer"
+
+        timestamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        connection.execute(
+            """
+            INSERT INTO accounts_events (
+                event_id, event_type, customer_id, invoice_id,
+                amount_minor, currency, received_at
+            ) VALUES (
+                :event_id, :event_type, :customer_id, :invoice_id,
+                :amount_minor, :currency, :received_at
+            )
+            """,
+            {**event, "received_at": timestamp},
+        )
+        connection.execute(
+            """
+            INSERT INTO audit_logs (
+                timestamp, user_request, detected_intent, selected_tool,
+                result_status, details
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (
+                timestamp, f"Accounts event {event['event_id']}", event["event_type"],
+                "accounts_webhook", "pending_review", json.dumps(event),
+            ),
+        )
+        return "queued"
+
+
+def get_accounts_events(limit: int = 50) -> list[dict]:
+    with closing(get_connection()) as connection, connection:
+        _ensure_accounts_events_table(connection)
+        rows = connection.execute(
+            """
+            SELECT * FROM accounts_events
+            WHERE review_status = 'pending_review'
+            ORDER BY received_at DESC, event_id DESC
+            LIMIT ?
+            """,
+            (limit,),
+        ).fetchall()
     return [dict(row) for row in rows]
