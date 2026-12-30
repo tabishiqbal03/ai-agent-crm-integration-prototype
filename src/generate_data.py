@@ -186,6 +186,10 @@ def create_database(num_customers: int = 40) -> None:
         )
 
         cursor.execute(
+            "DROP TABLE IF EXISTS accounts_events"
+        )
+
+        cursor.execute(
             """
             CREATE TABLE customers (
                 customer_id TEXT PRIMARY KEY,
